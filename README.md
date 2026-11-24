@@ -23,6 +23,24 @@ moves money, this service decides whether a movement looks like fraud.
 | Safe model loading | The saved bundle carries its version, training time, metrics and feature list; the service refuses to start with a model trained on a different feature set. |
 | Money | Amounts are integer minor units, never floats (same convention as the ledger). |
 
+## Security, performance and concurrency
+
+| Risk | Guard |
+|---|---|
+| Unauthenticated access | `X-API-Key` required on `/v1/*` when `FRAUD_API_KEYS` is set (comma-separated, ≥16 chars, several keys allowed for rotation). Keys are compared in constant time. `/health` stays public. |
+| Retries / duplicate requests | Scoring is idempotent per `transaction_id`: a retry gets the original answer (`Idempotent-Replayed: true`) and does **not** update account state again, so network retries can't inflate velocity and wrongly decline a customer. Same id with a different payload → `409`. |
+| Race conditions | Each account has its own lock; the duplicate check, feature computation and state update happen inside it. Tested with 200 concurrent transactions on one account (no lost updates) and 50 concurrent copies of one transaction (scored exactly once). Different accounts never block each other. |
+| Out-of-order events | The 24h window is kept sorted; a late event only counts transactions that happened before it. |
+| Memory exhaustion | Account state and the idempotency cache are bounded LRU maps with expiry (`FRAUD_MAX_ACCOUNTS`, default 100k), and known devices per account are capped. |
+| Oversized requests | Bodies over 16 KB are rejected with `413` before parsing, including chunked uploads. |
+| Overload | uvicorn `--limit-concurrency 200` answers `503` instead of queueing without bound; short keep-alive; no server header. |
+| Malicious model file | joblib uses pickle, which runs code on load. Training writes a SHA-256 next to the model and the service refuses to load a file that doesn't match. |
+| Latency | Single-row inference with OpenMP threads adds overhead; the image sets `OMP_NUM_THREADS=1`. Measured in-process on an M-series laptop: p50 **0.27 ms**, p99 **0.31 ms** per score (vs 1.49 / 4.56 ms with default threads). |
+
+State lives in process memory, so the service runs **one worker per container**. Scaling out
+needs the Redis-backed `AccountStateStore` from the roadmap; adding uvicorn workers would
+split an account's history between processes.
+
 ## Architecture
 
 ```mermaid
@@ -52,14 +70,14 @@ flowchart LR
 
 | Method | Path | Description |
 |---|---|---|
-| `POST` | `/v1/score` | Score one transaction |
+| `POST` | `/v1/score` | Score one transaction (idempotent per `transaction_id`) |
 | `GET` | `/v1/model` | Model version, training time, features, offline metrics, thresholds |
 | `GET` | `/health` | Liveness |
 
 OpenAPI UI: `/docs`.
 
 ```bash
-curl -s localhost:8000/v1/score -H 'content-type: application/json' -d '{
+curl -s localhost:8000/v1/score -H 'content-type: application/json' -H "X-API-Key: $FRAUD_API_KEY" -d '{
   "transaction_id": "tx-001",
   "account_id": "acc-42",
   "amount": 250000,
@@ -131,21 +149,25 @@ Docker (the model is trained during the image build):
 
 ```bash
 docker build -t fraud-scoring-service .
-docker run -p 8000:8000 fraud-scoring-service
+docker run -p 8000:8000 -e FRAUD_API_KEYS=change-me-to-a-long-random-key fraud-scoring-service
 ```
 
-Configuration (environment variables): `FRAUD_MODEL_PATH`, `FRAUD_REVIEW_THRESHOLD`, `FRAUD_DECLINE_THRESHOLD`.
+Configuration (environment variables): `FRAUD_API_KEYS`, `FRAUD_MODEL_PATH`, `FRAUD_REVIEW_THRESHOLD`,
+`FRAUD_DECLINE_THRESHOLD`, `FRAUD_MAX_ACCOUNTS`. Without `FRAUD_API_KEYS` authentication is off and a
+warning is logged — fine for local development only. Set `OMP_NUM_THREADS=1` when running outside Docker.
 
 ## Project layout
 
 ```
 src/fraud_scoring/
-  api.py            FastAPI app factory and endpoints
+  api.py            FastAPI app factory, endpoints, authentication
+  security.py       API key check, request body size limit
+  cache.py          Thread-safe bounded LRU/TTL map
   schemas.py        Request/response models and validation
   features.py       Online feature extraction + account state store
   rules.py          Hard rules and reason codes
-  scoring.py        Combines model score and rules into a decision
-  model.py          Versioned model bundle (save/load/validate)
+  scoring.py        Idempotent scoring: model score + rules → decision
+  model.py          Versioned model bundle (save/load, checksum, feature check)
   training/
     synthetic.py    Labelled synthetic transaction stream
     train.py        Dataset replay, training, evaluation (`fraud-train`)
@@ -155,7 +177,7 @@ tests/              pytest suite
 ## Roadmap
 
 - Kafka consumer for `ledger.transfer-events` from payment-ledger-service (score asynchronously, publish `fraud.decisions`).
-- Redis-backed `AccountStateStore` so several replicas share account state.
+- Redis-backed `AccountStateStore` (and idempotency cache) so several replicas share state.
 - Prometheus metrics: decision distribution, score histogram, latency; drift monitoring of feature distributions.
 - Per-decision explanations with SHAP instead of rule-based reasons only.
 - Model registry (MLflow) and shadow deployment of a challenger model.
